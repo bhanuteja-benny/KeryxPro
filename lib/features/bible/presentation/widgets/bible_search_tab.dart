@@ -54,34 +54,168 @@ class _BibleSearchTabState extends ConsumerState<BibleSearchTab> {
   bool _showVerseTextList = false;
   final ScrollController _buttonVerseTextScrollController = ScrollController();
   final Map<int, GlobalKey> _buttonVerseKeys = {};
+  List<int> _currentButtonVerseNumbers = const [];
+  int? _pendingScrollVerseNumber;
+  int _scrollRequestToken = 0;
 
   void _scrollToSelectedVerse(int verseNumber, [List<int>? totalVerses]) {
+    _pendingScrollVerseNumber = verseNumber;
+    final token = ++_scrollRequestToken;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 50), () {
-        if (!mounted) return;
-
-        if (totalVerses != null && totalVerses.isNotEmpty && _buttonVerseTextScrollController.hasClients) {
-          final index = totalVerses.indexOf(verseNumber);
-          if (index != -1) {
-            final maxExtent = _buttonVerseTextScrollController.position.maxScrollExtent;
-            final targetOffset = (index / totalVerses.length) * maxExtent;
-            _buttonVerseTextScrollController.jumpTo(targetOffset);
-          }
-        }
-
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          final key = _buttonVerseKeys[verseNumber];
-          if (key?.currentContext != null) {
-            Scrollable.ensureVisible(
-              key!.currentContext!,
-              alignment: 0.1,
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.easeInOut,
-            );
-          }
-        });
-      });
+      _tryExecutePendingScroll(token);
     });
+  }
+
+  void _tryExecutePendingScroll(int token) {
+    if (!mounted || token != _scrollRequestToken) return;
+    final targetVerse = _pendingScrollVerseNumber;
+    if (targetVerse == null) return;
+    if (!_buttonVerseTextScrollController.hasClients) return;
+
+    _pendingScrollVerseNumber = null;
+    _seekAndEnsureVisible(targetVerse, token);
+  }
+
+  void _seekAndEnsureVisible(
+    int targetVerse,
+    int token, {
+    double? lowOffset,
+    double? highOffset,
+    int attempt = 0,
+  }) {
+    if (!mounted || token != _scrollRequestToken) return;
+    if (!_buttonVerseTextScrollController.hasClients) return;
+
+    final directContext = _buttonVerseKeys[targetVerse]?.currentContext;
+    if (directContext != null) {
+      Scrollable.ensureVisible(
+        directContext,
+        alignment: 0.1,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeInOut,
+      );
+      return;
+    }
+
+    if (attempt >= 12) return;
+
+    final position = _buttonVerseTextScrollController.position;
+    final maxExtent = position.maxScrollExtent;
+    if (maxExtent <= 0) return;
+
+    final verseNumbers = _currentButtonVerseNumbers;
+    if (verseNumbers.isEmpty) return;
+
+    int effectiveTarget = targetVerse;
+    int targetIndex = verseNumbers.indexOf(targetVerse);
+    if (targetIndex == -1) {
+      effectiveTarget = verseNumbers.reduce(
+        (a, b) => (a - targetVerse).abs() <= (b - targetVerse).abs() ? a : b,
+      );
+      final closestContext = _buttonVerseKeys[effectiveTarget]?.currentContext;
+      if (closestContext != null) {
+        Scrollable.ensureVisible(
+          closestContext,
+          alignment: 0.1,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeInOut,
+        );
+        return;
+      }
+      targetIndex = verseNumbers.indexOf(effectiveTarget);
+      if (targetIndex == -1) return;
+    }
+
+    double low = (lowOffset ?? 0.0).clamp(0.0, maxExtent);
+    double? nextHigh = highOffset?.clamp(0.0, maxExtent);
+    double high = nextHigh ?? maxExtent;
+
+    double nextOffset;
+    if (attempt == 0) {
+      final denom = verseNumbers.length > 1 ? verseNumbers.length - 1 : 1;
+      nextOffset = (targetIndex / denom) * maxExtent;
+    } else {
+      int? minMounted;
+      int? maxMounted;
+      for (final v in verseNumbers) {
+        if (_buttonVerseKeys[v]?.currentContext != null) {
+          minMounted ??= v;
+          maxMounted = v;
+        }
+      }
+
+      if (minMounted != null && maxMounted != null) {
+        final currentPixels = position.pixels.clamp(0.0, maxExtent);
+        if (effectiveTarget < minMounted) {
+          high = currentPixels;
+          nextHigh = currentPixels;
+          if (low > high) low = 0.0;
+          final minMountedIdx = verseNumbers.indexOf(minMounted);
+          if (minMountedIdx > 0) {
+            final ratio = targetIndex / minMountedIdx;
+            nextOffset = low + (high - low) * ratio;
+          } else {
+            nextOffset = (low + high) / 2;
+          }
+        } else if (effectiveTarget > maxMounted) {
+          low = currentPixels;
+          if (nextHigh != null && currentPixels >= nextHigh - 1.0) {
+            nextHigh = null;
+            high = maxExtent;
+          }
+          final maxMountedIdx = verseNumbers.indexOf(maxMounted);
+          final remainingItems = verseNumbers.length - 1 - maxMountedIdx;
+          if (remainingItems > 0) {
+            final ratio = (targetIndex - maxMountedIdx) / remainingItems;
+            nextOffset = low + (high - low) * ratio;
+          } else {
+            nextOffset = (low + high) / 2;
+          }
+        } else {
+          nextOffset = (low + high) / 2;
+        }
+      } else {
+        nextOffset = (low + high) / 2;
+      }
+    }
+
+    nextOffset = nextOffset.clamp(0.0, maxExtent);
+    if ((nextOffset - position.pixels).abs() < 1.0 && attempt > 0) {
+      final step = position.viewportDimension * 0.5;
+      if (nextOffset <= position.pixels) {
+        nextOffset = (position.pixels - step).clamp(0.0, maxExtent);
+      } else {
+        nextOffset = (position.pixels + step).clamp(0.0, maxExtent);
+      }
+    }
+
+    _buttonVerseTextScrollController.jumpTo(nextOffset);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _seekAndEnsureVisible(
+        targetVerse,
+        token,
+        lowOffset: low,
+        highOffset: nextHigh,
+        attempt: attempt + 1,
+      );
+    });
+  }
+
+  void _navigateToSelectedVerse(WidgetRef ref) {
+    final selectedSet = ref.read(selectedVersesProvider);
+    final secSelectedSet = ref.read(secondarySelectedVersesProvider);
+    final combined = selectedSet.isNotEmpty ? selectedSet : secSelectedSet;
+    if (combined.isEmpty) return;
+
+    final targetVerse = combined.reduce((a, b) => a < b ? a : b);
+    if (_selectedButtonViewTab != 'Verses' || !_showVerseTextList) {
+      setState(() {
+        _selectedButtonViewTab = 'Verses';
+        _showVerseTextList = true;
+      });
+    }
+    _scrollToSelectedVerse(targetVerse);
   }
 
   final ScrollController _otScrollController = ScrollController();
@@ -114,6 +248,7 @@ class _BibleSearchTabState extends ConsumerState<BibleSearchTab> {
     _ntScrollController.dispose();
     _chScrollController.dispose();
     _vsScrollController.dispose();
+    _buttonVerseTextScrollController.dispose();
     super.dispose();
   }
 
@@ -1523,11 +1658,28 @@ suffixIconConstraints: const BoxConstraints.tightFor(width: 56, height: 28),
                           bookDisplay = '$book ($alias)';
                         }
                       }
-                      return Text(
-                        '$bookDisplay $chapter',
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.blueAccent),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      return Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              '$bookDisplay $chapter',
+                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.blueAccent),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (_isButtonViewMode) ...[
+                            const SizedBox(width: 4),
+                            IconButton(
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints.tightFor(width: 22, height: 20),
+                              icon: const Icon(Icons.my_location, size: 14),
+                              color: Colors.blueAccent,
+                              tooltip: 'Scroll to selected verse',
+                              onPressed: () => _navigateToSelectedVerse(ref),
+                            ),
+                          ],
+                        ],
                       );
                     },
                     loading: () => const Text('Loading...', style: TextStyle(fontSize: 12, color: Colors.blueAccent)),
@@ -2121,6 +2273,14 @@ suffixIconConstraints: const BoxConstraints.tightFor(width: 56, height: 28),
     final primaryMap = {for (final v in primaryVerses) v.verseNumber: v};
     final secondaryMap = {for (final v in secondaryVerses) v.verseNumber: v};
     final allVerseNumbers = {...primaryMap.keys, ...secondaryMap.keys}.toList()..sort();
+    _currentButtonVerseNumbers = allVerseNumbers;
+
+    if (_pendingScrollVerseNumber != null) {
+      final token = ++_scrollRequestToken;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _tryExecutePendingScroll(token);
+      });
+    }
 
     final flatVerseItems = <({int verseNumber, BibleVerse verse, bool isSecondary})>[];
 
